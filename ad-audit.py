@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-Quick AD Audit (LDAP + DNS + BloodHound collection correlation)
+Quick AD Audit (LDAP + DNS + mandatory BloodHound correlation)
 
 Ne yapar:
 - LDAP/DNS tabanlı hızlı AD audit kontrollerini çalıştırır
-- Alternatif olarak mevcut BloodHound JSON çıktılarını okur
 - BloodHound collection log'unu parse eder
 - BloodHound JSON'ları ile LDAP bulgularını korele eder
 - Tek bir JSON rapor üretir
@@ -15,16 +14,19 @@ Gereksinimler:
 Not:
 - BloodHound graph/Neo4j sorgusu yapmaz; collection çıktıları ile audit bulgularını zenginleştirir.
 - Entegrasyon, özellikle unresolved host'lar, high value object'ler ve privileged hygiene korelasyonu için faydalıdır.
+- BloodHound collection başarısız olursa script hata ile sonlanır ve rapor üretmez.
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
+import ipaddress
 import json
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -70,7 +72,7 @@ LEGACY_OS_PATTERNS = [
 ]
 
 BH_FILE_TYPES = ["users", "groups", "computers", "domains", "gpos", "ous", "containers"]
-BH_TIMESTAMP_RE = re.compile(r"^(\d{14})_(users|groups|computers|domains|gpos|ous|containers)\.json$")
+BH_FILE_RE = re.compile(r"^(?P<prefix>.+)_(?P<kind>users|groups|computers|domains|gpos|ous|containers)\.json$")
 
 CRITICAL_COMPUTER_PATTERNS = [r"\bDC\b", r"DOMAIN", r"RDS", r"FTP", r"DB", r"DATABASE", r"SQL", r"FILE", r"BACKUP"]
 DOMAIN_CONTROLLER_PATTERNS = [
@@ -288,6 +290,14 @@ def normalize_user_for_ntlm(user: str, domain: str) -> str:
     return f"{short_domain_name}\\{user}"
 
 
+def extract_bh_username(user: str) -> str:
+    if "\\" in user:
+        return user.split("\\", 1)[1]
+    if "@" in user:
+        return user.split("@", 1)[0]
+    return user
+
+
 def is_critical_computer_name(name: Optional[str]) -> bool:
     if not name:
         return False
@@ -500,15 +510,54 @@ def resolve_host(resolver: dns.resolver.Resolver, host: str) -> Tuple[bool, Opti
 # BloodHound entegrasyonu
 # -----------------------------
 
-def build_bloodhound_command(args: argparse.Namespace) -> List[str]:
+def discover_domain_controller_fqdn(domain: str, resolver: dns.resolver.Resolver) -> Optional[str]:
+    try:
+        answers = resolver.resolve(f"_ldap._tcp.dc._msdcs.{domain}", "SRV")
+        for answer in answers:
+            target = str(getattr(answer, "target", "")).rstrip(".")
+            if target:
+                return target
+    except Exception:
+        pass
+
+    try:
+        answers = resolver.resolve(domain, "SOA")
+        for answer in answers:
+            primary = str(getattr(answer, "mname", "")).rstrip(".")
+            if primary:
+                return primary
+    except Exception:
+        pass
+
+    return None
+
+
+def build_bloodhound_command(args: argparse.Namespace, resolver: Optional[dns.resolver.Resolver] = None) -> List[str]:
+    bh_user = extract_bh_username(args.user)
+    bh_ns = args.bh_ns or args.dns_server or args.server
+    resolver = resolver or build_resolver(bh_ns)
+
+    bh_dc = args.bh_dc
+    if not bh_dc:
+        bh_dc = discover_domain_controller_fqdn(args.domain, resolver)
+    if not bh_dc:
+        try:
+            ipaddress.ip_address(args.server)
+        except ValueError:
+            bh_dc = args.server
+    if not bh_dc:
+        raise ValueError(
+            "BloodHound için DC FQDN belirlenemedi. --bh-dc verin veya DNS üzerinde _ldap._tcp.dc._msdcs kaydını doğrulayın."
+        )
+
     cmd = [
         args.bloodhound_binary,
         "-c", "All",
         "-d", args.domain,
-        "-u", args.bh_user or args.user,
+        "-u", bh_user,
         "-p", args.bh_password or args.password,
-        "-dc", args.bh_dc,
-        "-ns", args.bh_ns or args.dns_server or args.server,
+        "-dc", bh_dc,
+        "-ns", bh_ns,
     ]
     if args.bh_dns_tcp:
         cmd.append("--dns-tcp")
@@ -520,16 +569,20 @@ def build_bloodhound_command(args: argparse.Namespace) -> List[str]:
 
 
 def run_bloodhound_collection(args: argparse.Namespace) -> Dict[str, Any]:
-    """
-    FIX #1: bloodhound-python loglarini stderr'e yazar.
-    Her ikisini de capture edip combined_log olarak birlestiriyoruz.
-    """
-    if not args.run_bloodhound:
-        return {"enabled": False}
-
-    output_dir = Path(args.bloodhound_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    cmd = build_bloodhound_command(args)
+    """BloodHound collection'i gecici dizinde calistirir."""
+    output_dir = Path(tempfile.mkdtemp(prefix="ad-audit-bh-")).resolve()
+    try:
+        cmd = build_bloodhound_command(args)
+    except Exception as exc:
+        return {
+            "enabled": True,
+            "command": [],
+            "returncode": 1,
+            "stdout": "",
+            "stderr": str(exc),
+            "combined_log": str(exc),
+            "output_dir": str(output_dir),
+        }
 
     proc = subprocess.run(
         cmd,
@@ -551,6 +604,7 @@ def run_bloodhound_collection(args: argparse.Namespace) -> Dict[str, Any]:
         "stdout": stdout,
         "stderr": stderr,
         "combined_log": combined_log,
+        "output_dir": str(output_dir),
     }
 
 
@@ -601,19 +655,45 @@ def parse_bloodhound_log(log_text: str) -> Dict[str, Any]:
     return result
 
 
-def discover_bloodhound_prefix(directory: str) -> Optional[str]:
-    latest_prefix = None
-    latest_ts = None
-    for path in glob.glob(os.path.join(directory, "*_*.json")):
+def discover_bloodhound_file_map(directory: str) -> Dict[str, Any]:
+    candidates: Dict[str, Dict[str, str]] = {}
+    mtimes: Dict[str, float] = {}
+    discovered_files: List[str] = []
+
+    for path in glob.glob(os.path.join(directory, "**", "*.json"), recursive=True):
         name = os.path.basename(path)
-        m = BH_TIMESTAMP_RE.match(name)
-        if not m:
+        match = BH_FILE_RE.match(name)
+        if not match:
             continue
-        ts = m.group(1)
-        if latest_ts is None or ts > latest_ts:
-            latest_ts = ts
-            latest_prefix = ts
-    return latest_prefix
+
+        prefix = match.group("prefix")
+        kind = match.group("kind")
+        candidates.setdefault(prefix, {})[kind] = path
+        discovered_files.append(path)
+        try:
+            mtimes[prefix] = max(mtimes.get(prefix, 0), os.path.getmtime(path))
+        except OSError:
+            mtimes.setdefault(prefix, 0)
+
+    selected_prefix = None
+    selected_files: Dict[str, str] = {}
+    if candidates:
+        selected_prefix = max(
+            candidates.keys(),
+            key=lambda prefix: (len(candidates[prefix]), mtimes.get(prefix, 0), prefix),
+        )
+        selected_files = candidates[selected_prefix]
+
+    return {
+        "prefix": selected_prefix,
+        "files": selected_files,
+        "discovered_files": sorted(discovered_files),
+        "prefixes": sorted(candidates.keys()),
+    }
+
+
+def discover_bloodhound_prefix(directory: str) -> Optional[str]:
+    return discover_bloodhound_file_map(directory).get("prefix")
 
 
 def load_bloodhound_json_bundle(directory: str, prefix: Optional[str] = None, cleanup: bool = False) -> Dict[str, Any]:
@@ -623,7 +703,17 @@ def load_bloodhound_json_bundle(directory: str, prefix: Optional[str] = None, cl
     bu sayede ham BH JSON'lari diskte kalmaz, tum veri audit raporuna gomulur.
     """
     directory = str(Path(directory).resolve())
-    prefix = prefix or discover_bloodhound_prefix(directory)
+    discovery = discover_bloodhound_file_map(directory)
+    prefix = prefix or discovery.get("prefix")
+    selected_files = discovery.get("files", {}) if prefix == discovery.get("prefix") else {}
+    if prefix and not selected_files:
+        selected_files = {}
+        for path in discovery.get("discovered_files", []):
+            name = os.path.basename(path)
+            match = BH_FILE_RE.match(name)
+            if not match or match.group("prefix") != prefix:
+                continue
+            selected_files[match.group("kind")] = path
     bundle = {
         "directory": directory,
         "prefix": prefix,
@@ -631,13 +721,15 @@ def load_bloodhound_json_bundle(directory: str, prefix: Optional[str] = None, cl
         "counts": {},
         "data": {},
         "cleaned_up": [],
+        "discovered_files": discovery.get("discovered_files", []),
+        "available_prefixes": discovery.get("prefixes", []),
     }
     if not prefix:
         return bundle
 
     for kind in BH_FILE_TYPES:
-        file_path = os.path.join(directory, f"{prefix}_{kind}.json")
-        if not os.path.exists(file_path):
+        file_path = selected_files.get(kind)
+        if not file_path or not os.path.exists(file_path):
             continue
         with open(file_path, "r", encoding="utf-8") as f:
             obj = json.load(f)
@@ -1383,6 +1475,8 @@ def build_bloodhound_metadata(bundle: Dict[str, Any], bh_log: Dict[str, Any], ru
             "returncode": run_info.get("returncode"),
             "command": run_info.get("command"),
         },
+        "available_prefixes": bundle.get("available_prefixes", []),
+        "discovered_files": bundle.get("discovered_files", []),
         "raw_collection": raw_collection,
     }
 
@@ -1988,7 +2082,7 @@ def build_report(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Quick AD Audit (LDAP + DNS + BloodHound)")
+    parser = argparse.ArgumentParser(description="Quick AD Audit (LDAP + DNS + mandatory BloodHound)")
     parser.add_argument("--server", required=True, help="LDAP/DC server (IP or hostname)")
     parser.add_argument("--domain", required=True, help="AD domain, örn: corp.local")
     parser.add_argument("--user", required=True, help=r"NTLM user, örn: CORP\\jane.doe veya yalnızca jane.doe")
@@ -2002,22 +2096,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--debug", action="store_true", default=False, help="DEBUG ciktilarini goster")
 
     # BloodHound args
-    parser.add_argument("--run-bloodhound", action="store_true", help="Run bloodhound-python collection")
     parser.add_argument("--bloodhound-binary", default="bloodhound-python", help="Path to bloodhound-python binary")
-    parser.add_argument("--bloodhound-dir", default=".", help="Directory to store/read BloodHound JSONs")
-    parser.add_argument("--bh-user", help="Override BH collection user")
+    parser.add_argument("--bh-user", help=argparse.SUPPRESS)
     parser.add_argument("--bh-password", help="Override BH collection password")
     parser.add_argument("--bh-dc", help="Domain controller for BH collection")
     parser.add_argument("--bh-ns", help="Name server for BH collection")
     parser.add_argument("--bh-dns-tcp", action="store_true", help="Use TCP for DNS in BH collection")
-    parser.add_argument("--bh-disable-autogc", action="store_true", help="Disable auto Global Catalog in BH collection")
+    parser.add_argument("--bh-disable-autogc", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--bh-enable-autogc", action="store_false", dest="bh_disable_autogc", help="Enable auto Global Catalog discovery for BloodHound")
     parser.add_argument("--bh-gc", help="Override GC for BH collection")
-    parser.add_argument(
-        "--keep-bh-files",
-        action="store_true",
-        default=False,
-        help="BH JSON dosyalarini sildirme; varsayilan davranis rapora gomuldukten sonra siler.",
-    )
+    parser.set_defaults(bh_disable_autogc=True)
 
     return parser.parse_args()
 
@@ -2088,20 +2176,54 @@ def main() -> int:
             or bh_run_info.get("stdout", "")
         )
 
-        bh_bundle = load_bloodhound_json_bundle(args.bloodhound_dir, cleanup=not args.keep_bh_files)
+        bh_output_dir = bh_run_info.get("output_dir")
+        bh_bundle = load_bloodhound_json_bundle(bh_output_dir, cleanup=True)
         bh_meta = build_bloodhound_metadata(bh_bundle, bh_log, bh_run_info)
 
         # Debug bilgisi
         if args.debug:
             print(f"[DEBUG] bh_meta.enabled     : {bh_meta['enabled']}")
         if args.debug:
+            print(f"[DEBUG] bh_run.returncode   : {bh_run_info.get('returncode')}")
+        if args.debug and bh_run_info.get("command"):
+            print(f"[DEBUG] bh_effective.user  : {bh_run_info['command'][bh_run_info['command'].index('-u') + 1]}")
+        if args.debug and bh_run_info.get("command"):
+            print(f"[DEBUG] bh_effective.dc    : {bh_run_info['command'][bh_run_info['command'].index('-dc') + 1]}")
+        if args.debug and bh_run_info.get("command"):
+            print(f"[DEBUG] bh_effective.ns    : {bh_run_info['command'][bh_run_info['command'].index('-ns') + 1]}")
+        if args.debug:
+            print(f"[DEBUG] bh_output.dir      : {bh_output_dir}")
+        if args.debug:
             print(f"[DEBUG] bh_bundle.prefix    : {bh_bundle.get('prefix')}")
         if args.debug:
             print(f"[DEBUG] bh_bundle.counts    : {bh_bundle.get('counts')}")
         if args.debug:
+            print(f"[DEBUG] bh_bundle.files     : {bh_bundle.get('files')}")
+        if args.debug:
+            print(f"[DEBUG] bh_bundle.available : {bh_bundle.get('available_prefixes')}")
+        if args.debug:
+            print(f"[DEBUG] bh_bundle.discovered: {len(bh_bundle.get('discovered_files', []))} dosya")
+        if args.debug:
             print(f"[DEBUG] parsed_log.raw_lines: {len(bh_log.get('raw_lines', []))} satir")
         if args.debug:
             print(f"[DEBUG] unresolved_hosts    : {len(bh_log.get('unresolved_hosts', []))}")
+
+        if bh_run_info.get("returncode") != 0:
+            print(json.dumps({
+                "error": "BloodHound collection failed",
+                "returncode": bh_run_info.get("returncode"),
+                "stderr": bh_run_info.get("stderr", ""),
+                "stdout": bh_run_info.get("stdout", ""),
+            }, ensure_ascii=False, indent=2))
+            return 3
+
+        if not bh_bundle.get("counts"):
+            print(json.dumps({
+                "error": "BloodHound collection completed but no loadable JSON files were found",
+                "output_dir": bh_output_dir,
+                "discovered_files": bh_bundle.get("discovered_files", []),
+            }, ensure_ascii=False, indent=2))
+            return 3
 
         if bh_meta["enabled"]:
             bh_users = extract_bh_users(bh_bundle)
@@ -2175,10 +2297,6 @@ def main() -> int:
         cleaned = bh_bundle.get("cleaned_up", [])
         if cleaned:
             print(f"[+] BloodHound JSON'lari rapora gomuldu ve diskten silindi ({len(cleaned)} dosya)")
-        elif bh_meta.get("enabled") and not args.keep_bh_files:
-            print("[!] BloodHound JSON silinmedi (dosya bulunamadi veya --bloodhound-dir farkli)")
-        if args.keep_bh_files:
-            print("[i] --keep-bh-files aktif: BH JSON dosyalari diskte birakıldı")
 
         return 0
     finally:
